@@ -5,14 +5,23 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
+import json
 import os
 from pathlib import Path
+import uuid
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
@@ -77,6 +86,20 @@ activities = {
     }
 }
 
+# Teacher credentials are loaded from a JSON file for simple local auth.
+teachers_file = current_dir / "teachers.json"
+with open(teachers_file, "r", encoding="utf-8") as file:
+    teacher_credentials = json.load(file)
+
+# Tracks active teacher sessions by token.
+active_sessions = {}
+
+
+def require_teacher_token(auth_token: str | None) -> str:
+    if not auth_token or auth_token not in active_sessions:
+        raise HTTPException(status_code=401, detail="Teacher authentication required")
+    return active_sessions[auth_token]
+
 
 @app.get("/")
 def root():
@@ -88,9 +111,44 @@ def get_activities():
     return activities
 
 
+@app.post("/auth/login")
+def login_teacher(payload: LoginRequest):
+    stored_password = teacher_credentials.get(payload.username)
+    if not stored_password or stored_password != payload.password:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    token = uuid.uuid4().hex
+    active_sessions[token] = payload.username
+    return {"message": "Teacher login successful", "token": token, "username": payload.username}
+
+
+@app.post("/auth/logout")
+def logout_teacher(x_auth_token: str | None = Header(default=None, alias="X-Auth-Token")):
+    require_teacher_token(x_auth_token)
+    del active_sessions[x_auth_token]
+    return {"message": "Teacher logged out"}
+
+
+@app.get("/auth/session")
+def get_session_status(x_auth_token: str | None = Header(default=None, alias="X-Auth-Token")):
+    if not x_auth_token or x_auth_token not in active_sessions:
+        return {"authenticated": False}
+
+    return {
+        "authenticated": True,
+        "username": active_sessions[x_auth_token]
+    }
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    x_auth_token: str | None = Header(default=None, alias="X-Auth-Token")
+):
     """Sign up a student for an activity"""
+    require_teacher_token(x_auth_token)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -111,8 +169,14 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    x_auth_token: str | None = Header(default=None, alias="X-Auth-Token")
+):
     """Unregister a student from an activity"""
+    require_teacher_token(x_auth_token)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
